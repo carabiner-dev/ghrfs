@@ -20,8 +20,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carabiner-dev/github"
@@ -40,6 +42,13 @@ const (
 )
 
 func New(optFns ...optFunc) (*ReleaseFileSystem, error) {
+	return NewWithContext(context.Background(), optFns...)
+}
+
+// NewWithContext is New with a context for what it does before returning:
+// reading the release from GitHub and, with a cache, downloading its
+// assets. When the context ends, so do they.
+func NewWithContext(ctx context.Context, optFns ...optFunc) (*ReleaseFileSystem, error) {
 	opts := defaultOptions
 	for _, fn := range optFns {
 		if err := fn(&opts); err != nil {
@@ -47,15 +56,18 @@ func New(optFns ...optFunc) (*ReleaseFileSystem, error) {
 		}
 	}
 
-	return NewWithOptions(&opts)
+	return NewWithOptionsWithContext(ctx, &opts)
 }
 
 // NewWithOptions takes an options set and return a new RFS
 func NewWithOptions(opts *Options) (*ReleaseFileSystem, error) {
-	c, err := github.NewClient(
-		github.WithToken(opts.Token),
-		github.WithHost(opts.Host),
-	)
+	return NewWithOptionsWithContext(context.Background(), opts)
+}
+
+// NewWithOptionsWithContext is NewWithOptions with a context (see
+// NewWithContext).
+func NewWithOptionsWithContext(ctx context.Context, opts *Options) (*ReleaseFileSystem, error) {
+	c, err := newClient(opts.Host, opts.Token, opts.NoEnvironmentToken)
 	if err != nil {
 		return nil, err
 	}
@@ -66,11 +78,32 @@ func NewWithOptions(opts *Options) (*ReleaseFileSystem, error) {
 		retryWait: retryInitialWait,
 	}
 
-	if err := rfs.LoadRelease(); err != nil {
+	if err := rfs.LoadReleaseWithContext(ctx); err != nil {
 		return nil, fmt.Errorf("loading release: %w", err)
 	}
 
 	return rfs, nil
+}
+
+// noToken is a token reader that has none: what a client is given so that
+// it does not look for a token in the environment.
+type noToken struct{}
+
+func (noToken) ReadToken() (string, error) { return "", nil }
+
+// newClient returns a GitHub client for a host. Given no token it falls
+// back to the environment's, unless told not to.
+func newClient(host, token string, noEnvironmentToken bool) (*github.Client, error) {
+	if token == "" && noEnvironmentToken {
+		return github.NewClient(
+			github.WithHost(host),
+			github.WithTokenReader(noToken{}),
+		)
+	}
+	return github.NewClient(
+		github.WithToken(token),
+		github.WithHost(host),
+	)
 }
 
 // Ensure RFS implements fs.FS
@@ -86,6 +119,34 @@ type ReleaseFileSystem struct {
 	Release   ReleaseData
 	client    *github.Client
 	retryWait time.Duration
+
+	// ownCache is the cache directory when the file system made it itself
+	// (no CachePath was given): the one it removes. cleanup removes it
+	// when the file system is no longer reachable and nobody called Close.
+	cacheMu  sync.Mutex
+	ownCache string
+	cleanup  runtime.Cleanup
+}
+
+// Close removes the cache directory the file system made for itself. A
+// directory the caller chose (CachePath) is the caller's and is left alone.
+// What is opened afterwards is read from GitHub.
+//
+// Calling it is not required: a file system that is dropped has its
+// directory removed when it is collected. Close removes it now.
+func (rfs *ReleaseFileSystem) Close() error {
+	rfs.cacheMu.Lock()
+	defer rfs.cacheMu.Unlock()
+	if rfs.ownCache == "" {
+		return nil
+	}
+	rfs.cleanup.Stop()
+	path := rfs.ownCache
+	rfs.ownCache = ""
+	if err := os.RemoveAll(path); err != nil {
+		return fmt.Errorf("removing the cache directory: %w", err)
+	}
+	return nil
 }
 
 // ReleaseData captures the release information from github
@@ -103,6 +164,11 @@ type ReleaseData struct {
 // LoadRelease queries the GitHub API and loads the release data,
 // optionally catching the assets
 func (rfs *ReleaseFileSystem) LoadRelease() error {
+	return rfs.LoadReleaseWithContext(context.Background())
+}
+
+// LoadReleaseWithContext is LoadRelease with a context for its requests.
+func (rfs *ReleaseFileSystem) LoadReleaseWithContext(ctx context.Context) error {
 	// Use the stock release endpoint
 	releaseURL := fmt.Sprintf(
 		releaseURLMask, rfs.Options.Organization, rfs.Options.Repository, rfs.Options.Tag,
@@ -116,7 +182,7 @@ func (rfs *ReleaseFileSystem) LoadRelease() error {
 	}
 
 	// Call the API to get the data
-	resp, err := rfs.getWithRetry(context.Background(), rfs.client, releaseURL)
+	resp, err := rfs.getWithRetry(ctx, rfs.client, releaseURL)
 	if err != nil {
 		return fmt.Errorf("loading release: %w", err)
 	}
@@ -139,7 +205,7 @@ func (rfs *ReleaseFileSystem) LoadRelease() error {
 	}
 
 	if rfs.Options.Cache {
-		if err := rfs.CacheRelease(); err != nil {
+		if err := rfs.CacheReleaseWithContext(ctx); err != nil {
 			return fmt.Errorf("caching release: %w", err)
 		}
 	}
@@ -245,6 +311,12 @@ func (rfs *ReleaseFileSystem) OpenCachedFile(name string) (fs.File, error) {
 // of a URL. The token authenticates the request, which is required to
 // download assets from private releases.
 func getClientForURL(urlString, token string) (*github.Client, error) {
+	return clientForURL(urlString, token, false)
+}
+
+// clientForURL is getClientForURL, told whether a missing token may be
+// looked for in the environment.
+func clientForURL(urlString, token string, noEnvironmentToken bool) (*github.Client, error) {
 	// The download URL from the assets is not on the same host as
 	// the API, so we need a new client
 	u, err := url.Parse(urlString)
@@ -253,14 +325,7 @@ func getClientForURL(urlString, token string) (*github.Client, error) {
 	}
 
 	// Request the file using a client with the asset URL
-	c, err := github.NewClient(
-		github.WithToken(token),
-		github.WithHost(u.Hostname()),
-	)
-	if err != nil {
-		return nil, err
-	}
-	return c, nil
+	return newClient(u.Hostname(), token, noEnvironmentToken)
 }
 
 // getWithRetry issues an authenticated GET, retrying transient failures
@@ -310,6 +375,12 @@ func (rfs *ReleaseFileSystem) getWithRetry(ctx context.Context, client *github.C
 
 // OpenRemoteFile returns the asset file connected to its data stream
 func (rfs *ReleaseFileSystem) OpenRemoteFile(name string) (fs.File, error) {
+	return rfs.OpenRemoteFileWithContext(context.Background(), name)
+}
+
+// OpenRemoteFileWithContext is OpenRemoteFile with a context for the
+// request and for reading the file: when it ends, reads fail.
+func (rfs *ReleaseFileSystem) OpenRemoteFileWithContext(ctx context.Context, name string) (fs.File, error) {
 	i, ok := rfs.Release.fileIndex[name]
 	if !ok {
 		return nil, fmt.Errorf("opening %q: %w", name, fs.ErrNotExist)
@@ -323,14 +394,14 @@ func (rfs *ReleaseFileSystem) OpenRemoteFile(name string) (fs.File, error) {
 	}
 
 	// Assets are not downloaded from the API, we need a new client
-	c, err := getClientForURL(asset.URL, rfs.Options.Token)
+	c, err := clientForURL(asset.URL, rfs.Options.Token, rfs.Options.NoEnvironmentToken)
 	if err != nil {
 		return nil, err
 	}
 
 	// Send the request to fetch the asset. The body is handed to the returned
 	// AssetFile's DataStream and closed by the caller via AssetFile.Close.
-	resp, err := rfs.getWithRetry(context.Background(), c, asset.URL) //nolint:bodyclose
+	resp, err := rfs.getWithRetry(ctx, c, asset.URL) //nolint:bodyclose
 	if err != nil {
 		return nil, fmt.Errorf("requesting asset %q: %w", name, err)
 	}
@@ -349,7 +420,18 @@ func (rfs *ReleaseFileSystem) OpenRemoteFile(name string) (fs.File, error) {
 // in `Options.CachePath`. Each asset file's data stream is copied to a local
 // file. If assets already have a DataStream defined, it is reused for copying
 // and it will be closed to be replaced by the new local file when it is used.
+//
+// Not every asset is cached: the options leave out the ones of other
+// extensions (CacheExtensions) and bound the size of one (CacheMaxSize), the
+// size of all (CacheMaxTotalSize) and their number (CacheMaxAssets). An asset
+// left out, or whose download failed, is read from GitHub when it is opened.
 func (rfs *ReleaseFileSystem) CacheRelease() error {
+	return rfs.CacheReleaseWithContext(context.Background())
+}
+
+// CacheReleaseWithContext is CacheRelease with a context for the downloads:
+// when it ends they stop, and the error is the context's.
+func (rfs *ReleaseFileSystem) CacheReleaseWithContext(ctx context.Context) error {
 	// If there is no cache path specified, create a temporary file
 	if rfs.Options.CachePath == "" {
 		path, err := os.MkdirTemp("", "github-release-fs-")
@@ -357,71 +439,136 @@ func (rfs *ReleaseFileSystem) CacheRelease() error {
 			return fmt.Errorf("creating temporary cache dir: %w", err)
 		}
 		rfs.Options.CachePath = path
+		// The directory is the file system's own: it goes when the file
+		// system is closed, or dropped without being closed.
+		rfs.cacheMu.Lock()
+		rfs.ownCache = path
+		rfs.cleanup = runtime.AddCleanup(rfs, func(dir string) {
+			os.RemoveAll(dir) //nolint:errcheck,gosec // nobody is left to tell
+		}, path)
+		rfs.cacheMu.Unlock()
 	}
 
 	// Cache the release data into a JSON file
-	f, err := os.Create(filepath.Join(rfs.Options.CachePath, releaseDataFile))
-	if err != nil {
-		return fmt.Errorf("creating release data file: %w", err)
-	}
-
-	//nolint:musttag
-	if err := json.NewEncoder(f).Encode(rfs.Release); err != nil {
-		return fmt.Errorf("encoding release data: %w", err)
+	if err := rfs.writeReleaseData(); err != nil {
+		return err
 	}
 
 	// Now copy the file data to the local cache
-	t := throttler.New(rfs.Options.ParallelDownloads, len(rfs.Release.Assets))
-	for _, a := range rfs.Release.Assets {
+	toCache := rfs.assetsToCache()
+	t := throttler.New(rfs.Options.ParallelDownloads, len(toCache))
+	for _, a := range toCache {
 		go func() {
-			// Check if the options have preferences for max size or extensions
-			// to cache. If unmatched, the asset will not be cached but it will
-			// be pulled remotely if needed.
-
-			// Skip if over max size
-			if rfs.Options.CacheMaxSize > 0 && rfs.Options.CacheMaxSize < a.Size() {
-				t.Done(nil)
-				return
-			}
-
-			// Skip if extensions are defined but the file ext is not one of them
-			if len(rfs.Options.CacheExtensions) > 0 &&
-				(strings.TrimPrefix(filepath.Ext(a.Name()), ".") == "" ||
-					!slices.Contains(rfs.Options.CacheExtensions, strings.TrimPrefix(filepath.Ext(a.Name()), "."))) {
-				t.Done(nil)
-				return
-			}
-
-			var src fs.File
-			var err error
-			if a.DataStream != nil {
-				src = a
-			} else {
-				src, err = rfs.OpenRemoteFile(a.Name())
-				if err != nil {
-					t.Done(err)
-					return
-				}
-			}
-
-			dst, err := os.Create(filepath.Join(rfs.Options.CachePath, a.Name()))
-			if err != nil {
-				t.Done(err)
-				return
-			}
-
-			if _, err := io.Copy(dst, src); err != nil {
-				t.Done(err)
-				return
-			}
-			// Close the source file handle we opened
-			src.Close() //nolint:errcheck,gosec
-
-			t.Done(nil)
+			t.Done(rfs.cacheAsset(ctx, a))
 		}()
 		t.Throttle()
 	}
 	rfs.Options.Cache = true
 
+	// An asset that could not be cached is read from GitHub when it is
+	// opened, so its failure is not the cache's. A context that ended is:
+	// the caller asked for the work to stop.
+	return ctx.Err()
+}
+
+// writeReleaseData keeps the release's data beside its cached assets.
+func (rfs *ReleaseFileSystem) writeReleaseData() error {
+	f, err := os.Create(filepath.Join(rfs.Options.CachePath, releaseDataFile))
+	if err != nil {
+		return fmt.Errorf("creating release data file: %w", err)
+	}
+	defer f.Close() //nolint:errcheck
+
+	//nolint:musttag
+	if err := json.NewEncoder(f).Encode(rfs.Release); err != nil {
+		return fmt.Errorf("encoding release data: %w", err)
+	}
 	return nil
+}
+
+// assetsToCache picks the assets the cache is to hold, in the release's
+// order: those of the extensions asked for and no larger than the most an
+// asset may be, until their number or their size together would pass what
+// the cache may hold.
+func (rfs *ReleaseFileSystem) assetsToCache() []*AssetFile {
+	opts := &rfs.Options
+	picked := []*AssetFile{}
+	var total int64
+	for _, a := range rfs.Release.Assets {
+		if opts.CacheMaxSize > 0 && a.Size() > opts.CacheMaxSize {
+			continue
+		}
+		if len(opts.CacheExtensions) > 0 {
+			ext := strings.TrimPrefix(filepath.Ext(a.Name()), ".")
+			if ext == "" || !slices.Contains(opts.CacheExtensions, ext) {
+				continue
+			}
+		}
+		if opts.CacheMaxAssets > 0 && len(picked) >= opts.CacheMaxAssets {
+			break
+		}
+		if opts.CacheMaxTotalSize > 0 && total+a.Size() > opts.CacheMaxTotalSize {
+			continue
+		}
+		total += a.Size()
+		picked = append(picked, a)
+	}
+	return picked
+}
+
+// errAssetLargerThanDeclared is the failure of an asset whose data runs past
+// the size GitHub reported for it.
+var errAssetLargerThanDeclared = errors.New("the asset is larger than the release says")
+
+// cacheAsset copies one asset into the cache. It never keeps a partial
+// file: an asset that failed to download, that the context cut short or
+// that turns out larger than the release said (the size the limits were
+// checked against) is removed, and is then read from GitHub when opened.
+func (rfs *ReleaseFileSystem) cacheAsset(ctx context.Context, a *AssetFile) (err error) {
+	var src fs.File = a
+	if a.DataStream == nil {
+		src, err = rfs.OpenRemoteFileWithContext(ctx, a.Name())
+		if err != nil {
+			return err
+		}
+	}
+	defer src.Close() //nolint:errcheck
+
+	path := filepath.Join(rfs.Options.CachePath, a.Name())
+	dst, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := dst.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			os.Remove(path) //nolint:errcheck,gosec // best effort: the asset is read remotely
+		}
+	}()
+
+	// One byte more than declared is asked for, to tell an asset that is
+	// what the release says from one that keeps going.
+	n, err := io.Copy(dst, io.LimitReader(&contextReader{ctx: ctx, r: src}, a.Size()+1))
+	if err != nil {
+		return err
+	}
+	if n > a.Size() {
+		return fmt.Errorf("caching %q: %w", a.Name(), errAssetLargerThanDeclared)
+	}
+	return nil
+}
+
+// contextReader reads until its context ends.
+type contextReader struct {
+	ctx context.Context //nolint:containedctx // the reader lives for one copy
+	r   io.Reader
+}
+
+func (c *contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
