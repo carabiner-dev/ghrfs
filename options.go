@@ -19,19 +19,47 @@ type Options struct {
 	Organization      string
 	Repository        string
 	CachePath         string
-	CacheMaxSize      int64
-	CacheExtensions   []string
-	Tag               string
+	// CacheMaxSize is the largest asset, in bytes, that is cached. A larger
+	// one is left out of the cache and read from GitHub when it is opened.
+	// Zero is no limit; New sets DefaultCacheMaxSize.
+	CacheMaxSize int64
+	// CacheMaxTotalSize is the most, in bytes, the cache holds of a
+	// release. Assets are cached in the release's order until the next one
+	// would pass it; the rest are read from GitHub when opened. Zero is no
+	// limit; New sets DefaultCacheMaxTotalSize.
+	CacheMaxTotalSize int64
+	// CacheMaxAssets is the most assets the cache holds of a release, the
+	// rest being read from GitHub when opened. Zero is no limit; New sets
+	// DefaultCacheMaxAssets.
+	CacheMaxAssets  int
+	CacheExtensions []string
+	Tag             string
 	// Token is an access token used to authenticate against the GitHub API
 	// and to download release assets. It is required to read from private
 	// releases. When empty, the underlying GitHub client falls back to the
-	// GITHUB_TOKEN environment variable.
+	// GITHUB_TOKEN environment variable, unless NoEnvironmentToken is set.
 	Token string
+	// NoEnvironmentToken stops the fall back to the GITHUB_TOKEN environment
+	// variable: with no Token, requests are made unauthenticated. For a
+	// program that reads releases for others and must never do it with a
+	// token of its own that happens to be in its environment.
+	NoEnvironmentToken bool
 	// Retries is the number of additional attempts (with exponential backoff)
 	// made when a release or asset request fails with a transient error
 	// (a network error, or HTTP 429 or 5xx). Zero disables retries.
 	Retries uint
 }
+
+// What New lets a cache hold unless told otherwise. A release can carry a
+// thousand assets of two gigabytes each, and caching one is a download of
+// all of it to local disk: the defaults keep a release nobody looked at
+// first from filling it. What is left out of the cache is still read from
+// GitHub when it is opened.
+const (
+	DefaultCacheMaxSize      int64 = 512 << 20 // an asset: 512 MiB
+	DefaultCacheMaxTotalSize int64 = 2 << 30   // a release: 2 GiB
+	DefaultCacheMaxAssets          = 500
+)
 
 // Default options
 var defaultOptions = Options{
@@ -39,6 +67,9 @@ var defaultOptions = Options{
 	Cache:             false,
 	ParallelDownloads: 3,
 	Retries:           3,
+	CacheMaxSize:      DefaultCacheMaxSize,
+	CacheMaxTotalSize: DefaultCacheMaxTotalSize,
+	CacheMaxAssets:    DefaultCacheMaxAssets,
 }
 
 const releasePathPattern = `/([A-Za-z0-9-_\.]+)/([A-Za-z0-9-_\.]+)/releases/tag/(\S+)`
@@ -145,9 +176,38 @@ func WithParallelDownloads(dl int) optFunc {
 	}
 }
 
+// WithCacheMaxSize sets the largest asset, in bytes, that is cached. Zero
+// is no limit.
 func WithCacheMaxSize(size int64) optFunc {
 	return func(opts *Options) error {
 		opts.CacheMaxSize = size
+		return nil
+	}
+}
+
+// WithCacheMaxTotalSize sets the most, in bytes, the cache holds of a
+// release. Zero is no limit.
+func WithCacheMaxTotalSize(size int64) optFunc {
+	return func(opts *Options) error {
+		opts.CacheMaxTotalSize = size
+		return nil
+	}
+}
+
+// WithCacheMaxAssets sets the most assets the cache holds of a release.
+// Zero is no limit.
+func WithCacheMaxAssets(n int) optFunc {
+	return func(opts *Options) error {
+		opts.CacheMaxAssets = n
+		return nil
+	}
+}
+
+// WithEnvironmentToken says whether a file system given no token falls back
+// to the GITHUB_TOKEN environment variable. It does unless told not to.
+func WithEnvironmentToken(use bool) optFunc {
+	return func(opts *Options) error {
+		opts.NoEnvironmentToken = !use
 		return nil
 	}
 }
