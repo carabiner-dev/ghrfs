@@ -397,19 +397,13 @@ func (rfs *ReleaseFileSystem) OpenRemoteFileWithContext(ctx context.Context, nam
 	// Get the asset metadata
 	asset := rfs.Release.Assets[i]
 
-	// The asset is read from the API, which answers its bytes to who
-	// accepts them and its description otherwise. The address a browser
-	// downloads from answers a token 404 when the repository is private,
-	// so it is used only for an asset whose data has no other.
-	assetURL, headers := asset.APIURL, http.Header{"Accept": []string{"application/octet-stream"}}
-	if assetURL == "" {
-		assetURL, headers = asset.URL, nil
-	}
-	if assetURL == "" {
-		return nil, fmt.Errorf("no URL found in asset data")
-	}
-
-	c, err := rfs.clientFor(assetURL)
+	// An asset has two addresses. The one a browser downloads from is
+	// not the API's and is not held to its rate limit, which is low for
+	// who has no token: it is the one read without a token, and all a
+	// public repository needs. It answers a token 404 when the repository
+	// is private, so with a token the asset is read from the API, which
+	// answers its bytes to who accepts them and its description otherwise.
+	assetURL, headers, c, err := rfs.assetRequest(asset)
 	if err != nil {
 		return nil, err
 	}
@@ -430,6 +424,29 @@ func (rfs *ReleaseFileSystem) OpenRemoteFileWithContext(ctx context.Context, nam
 		APIURL:     asset.APIURL,
 		ID:         asset.ID,
 	}, nil
+}
+
+// assetRequest says how an asset is read: from where, accepting what and
+// with which client. With a token it is the API's address, without one
+// the browser's; an asset whose data has only one is read from that one.
+func (rfs *ReleaseFileSystem) assetRequest(asset *AssetFile) (string, http.Header, *github.Client, error) {
+	if asset.APIURL != "" {
+		c, err := rfs.clientFor(asset.APIURL)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if c.Options.Token != "" || asset.URL == "" {
+			return asset.APIURL, http.Header{"Accept": []string{"application/octet-stream"}}, c, nil
+		}
+	}
+	if asset.URL == "" {
+		return "", nil, nil, fmt.Errorf("no URL found in asset data")
+	}
+	c, err := rfs.clientFor(asset.URL)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return asset.URL, nil, c, nil
 }
 
 // clientFor is the client that reads a URL: the file system's own when

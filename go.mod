@@ -3,7 +3,7 @@ module github.com/carabiner-dev/ghrfs
 go 1.26.0
 
 require (
-	github.com/carabiner-dev/github v0.2.5
+	github.com/carabiner-dev/github v0.2.6
 	github.com/nozzle/throttler v0.0.0-20180817012639-2ea982251481
 	github.com/stretchr/testify v1.12.1
 )
