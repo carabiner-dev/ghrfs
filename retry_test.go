@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -83,7 +85,7 @@ func TestGetWithRetry(t *testing.T) {
 				Options:   Options{Retries: tc.retries},
 				retryWait: time.Millisecond, // keep the test fast
 			}
-			resp, err := rfs.getWithRetry(context.Background(), client, "https://example.com/x")
+			resp, err := rfs.getWithRetry(context.Background(), client, "https://example.com/x", nil)
 
 			require.Equal(t, tc.wantCalls, caller.calls)
 			if tc.wantErr {
@@ -96,4 +98,71 @@ func TestGetWithRetry(t *testing.T) {
 			require.NoError(t, resp.Body.Close())
 		})
 	}
+}
+
+// assetCaller answers the requests for a release's assets, recording
+// what was asked and what was accepted.
+type assetCaller struct {
+	mu    sync.Mutex
+	asked []string
+}
+
+func (a *assetCaller) RequestWithContext(ctx context.Context, method, endpoint string, body io.Reader) (*http.Response, error) {
+	return a.RequestWithHeaders(ctx, method, endpoint, nil, body)
+}
+
+func (a *assetCaller) RequestWithHeaders(_ context.Context, _, endpoint string, headers http.Header, _ io.Reader) (*http.Response, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.asked = append(a.asked, endpoint+" accept="+headers.Get("Accept"))
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("the sbom"))}, nil
+}
+
+// An asset is read from the API, accepting its bytes: the address a
+// browser downloads from is closed to a token when the repository is
+// private. One whose data has no API address is read from the other.
+func TestOpenRemoteFileReadsFromTheAPI(t *testing.T) {
+	t.Parallel()
+	caller := &assetCaller{}
+	client, err := github.NewClient(github.WithCaller(caller))
+	require.NoError(t, err)
+
+	const (
+		sbomName   = "sbom.spdx.json"
+		oldName    = "old.json"
+		apiURL     = "https://api.github.com/repos/acme/private/releases/assets/42"
+		browserURL = "https://api.github.com/acme/private/releases/download/v1/old.json"
+	)
+	rfs := &ReleaseFileSystem{
+		Options: Options{Host: githubAPIURL},
+		client:  client,
+		Release: ReleaseData{
+			Assets: []*AssetFile{
+				{FileInfo: FileInfo{IName: sbomName, ISize: 8}, APIURL: apiURL, URL: "https://github.com/acme/private/releases/download/v1/sbom.spdx.json"},
+				{FileInfo: FileInfo{IName: oldName, ISize: 8}, URL: browserURL},
+			},
+			fileIndex: map[string]int{sbomName: 0, oldName: 1},
+		},
+	}
+
+	for _, name := range []string{sbomName, oldName} {
+		f, err := rfs.OpenRemoteFileWithContext(t.Context(), name)
+		require.NoError(t, err)
+		data, err := io.ReadAll(f)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		require.Equal(t, "the sbom", string(data))
+	}
+	require.Equal(t, []string{
+		apiURL + " accept=application/octet-stream",
+		browserURL + " accept=",
+	}, caller.asked)
+
+	// And the cache is filled the same way.
+	rfs.Options.CachePath = t.TempDir()
+	rfs.Options.ParallelDownloads = 1
+	require.NoError(t, rfs.CacheReleaseWithContext(t.Context()))
+	cached, err := os.ReadFile(filepath.Join(rfs.Options.CachePath, sbomName))
+	require.NoError(t, err)
+	require.Equal(t, "the sbom", string(cached))
 }

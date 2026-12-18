@@ -19,7 +19,11 @@ type AssetFile struct {
 	mtx        sync.Mutex
 	cachePath  string
 	URL        string `json:"browser_download_url"`
-	ID         int64  `json:"id"`
+	// APIURL is the asset in the API. It is where the asset is read
+	// from: unlike URL, which is for a browser's session, it opens to a
+	// token, so it is the one way into an asset of a private repository.
+	APIURL string `json:"url"`
+	ID     int64  `json:"id"`
 	FileInfo
 }
 
