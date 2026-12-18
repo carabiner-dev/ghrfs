@@ -182,7 +182,7 @@ func (rfs *ReleaseFileSystem) LoadReleaseWithContext(ctx context.Context) error 
 	}
 
 	// Call the API to get the data
-	resp, err := rfs.getWithRetry(ctx, rfs.client, releaseURL)
+	resp, err := rfs.getWithRetry(ctx, rfs.client, releaseURL, nil)
 	if err != nil {
 		return fmt.Errorf("loading release: %w", err)
 	}
@@ -303,6 +303,7 @@ func (rfs *ReleaseFileSystem) OpenCachedFile(name string) (fs.File, error) {
 		cachePath:  cachePath,
 		FileInfo:   rfs.Release.Assets[i].FileInfo,
 		URL:        rfs.Release.Assets[i].URL,
+		APIURL:     rfs.Release.Assets[i].APIURL,
 		ID:         rfs.Release.Assets[i].ID,
 	}, nil
 }
@@ -332,15 +333,22 @@ func clientForURL(urlString, token string, noEnvironmentToken bool) (*github.Cli
 // (network errors and HTTP 429 or 5xx responses) with exponential backoff up
 // to Options.Retries additional attempts. Client errors (4xx other than 429)
 // are returned immediately. On success the response is returned with its body
-// open; the caller is responsible for closing it.
-func (rfs *ReleaseFileSystem) getWithRetry(ctx context.Context, client *github.Client, reqURL string) (*http.Response, error) {
+// open; the caller is responsible for closing it. Headers, when there are
+// any, replace the ones the client sends by default.
+func (rfs *ReleaseFileSystem) getWithRetry(ctx context.Context, client *github.Client, reqURL string, headers http.Header) (*http.Response, error) {
 	wait := rfs.retryWait
 	if wait <= 0 {
 		wait = retryInitialWait
 	}
 
 	for attempt := uint(0); ; attempt++ {
-		resp, err := client.Call(ctx, http.MethodGet, reqURL, nil)
+		var resp *http.Response
+		var err error
+		if headers != nil {
+			resp, err = client.CallWithHeaders(ctx, http.MethodGet, reqURL, headers, nil)
+		} else {
+			resp, err = client.Call(ctx, http.MethodGet, reqURL, nil)
+		}
 		if err == nil {
 			return resp, nil
 		}
@@ -389,19 +397,20 @@ func (rfs *ReleaseFileSystem) OpenRemoteFileWithContext(ctx context.Context, nam
 	// Get the asset metadata
 	asset := rfs.Release.Assets[i]
 
-	if asset.URL == "" {
-		return nil, fmt.Errorf("no URL found in asset data")
-	}
-
-	// Assets are not downloaded from the API, we need a new client
-	c, err := clientForURL(asset.URL, rfs.Options.Token, rfs.Options.NoEnvironmentToken)
+	// An asset has two addresses. The one a browser downloads from is
+	// not the API's and is not held to its rate limit, which is low for
+	// who has no token: it is the one read without a token, and all a
+	// public repository needs. It answers a token 404 when the repository
+	// is private, so with a token the asset is read from the API, which
+	// answers its bytes to who accepts them and its description otherwise.
+	assetURL, headers, c, err := rfs.assetRequest(asset)
 	if err != nil {
 		return nil, err
 	}
 
 	// Send the request to fetch the asset. The body is handed to the returned
 	// AssetFile's DataStream and closed by the caller via AssetFile.Close.
-	resp, err := rfs.getWithRetry(ctx, c, asset.URL) //nolint:bodyclose
+	resp, err := rfs.getWithRetry(ctx, c, assetURL, headers) //nolint:bodyclose
 	if err != nil {
 		return nil, fmt.Errorf("requesting asset %q: %w", name, err)
 	}
@@ -412,8 +421,41 @@ func (rfs *ReleaseFileSystem) OpenRemoteFileWithContext(ctx context.Context, nam
 		cachePath:  "", // No cache path for remote files
 		FileInfo:   asset.FileInfo,
 		URL:        asset.URL,
+		APIURL:     asset.APIURL,
 		ID:         asset.ID,
 	}, nil
+}
+
+// assetRequest says how an asset is read: from where, accepting what and
+// with which client. With a token it is the API's address, without one
+// the browser's; an asset whose data has only one is read from that one.
+func (rfs *ReleaseFileSystem) assetRequest(asset *AssetFile) (string, http.Header, *github.Client, error) {
+	if asset.APIURL != "" {
+		c, err := rfs.clientFor(asset.APIURL)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if c.Options.Token != "" || asset.URL == "" {
+			return asset.APIURL, http.Header{"Accept": []string{"application/octet-stream"}}, c, nil
+		}
+	}
+	if asset.URL == "" {
+		return "", nil, nil, fmt.Errorf("no URL found in asset data")
+	}
+	c, err := rfs.clientFor(asset.URL)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return asset.URL, nil, c, nil
+}
+
+// clientFor is the client that reads a URL: the file system's own when
+// the URL is on the host it talks to, a new one for any other host.
+func (rfs *ReleaseFileSystem) clientFor(urlString string) (*github.Client, error) {
+	if u, err := url.Parse(urlString); err == nil && rfs.client != nil && u.Hostname() == rfs.Options.Host {
+		return rfs.client, nil
+	}
+	return clientForURL(urlString, rfs.Options.Token, rfs.Options.NoEnvironmentToken)
 }
 
 // CacheRelease downloads `ParallelDownloads` assets at a time and caches them
